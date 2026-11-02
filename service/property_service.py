@@ -338,7 +338,7 @@ class SearchFiltersService:
             if search_header == AvailableFilterLookups.bank_name.value:
                filter_data =  self.__serialize_dicts(await self.search_filter_repository.get_all_banks_filter())
             elif search_header == AvailableFilterLookups.state.value:
-                filter_data = self.search_filter_repository.get_all_state_filter()
+                filter_data = await self.search_filter_repository.get_all_state_filter()
             elif search_header == AvailableFilterLookups.district.value:
                 filter_data = self.__serialize_dicts(await self.search_filter_repository.get_all_district_filter_by_state_id(state_id=query_parameter))
             elif search_header == AvailableFilterLookups.city.value:
