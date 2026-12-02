@@ -74,6 +74,117 @@ def validate_auth_input(body, required_fields: list, is_login: bool = False) -> 
 
 
 
+def _coerce_property_fields(dict_body: dict, required_fields: list) -> dict:
+    """Validate and coerce property payload fields in place."""
+    date_fields = {
+        "auction_start_date",
+        "auction_end_date",
+        "auction_verified_on",
+        "emd_start_date",
+        "emd_end_date",
+    }
+
+    int_fields = {
+        "auction_id",
+        "property_id",
+        "state_id",
+        "district_id",
+        "city_id",
+        "bank_id",
+    }
+
+    numeric_fields = {
+        "emd_amount",
+        "reserve_price",
+        "increment_price",
+        "property_carpet_area_sqft",
+        "property_build_up_area_sqft",
+    }
+
+    str_fields = {
+        "property_pincode",
+        "percentage_of_loan",
+        "inspector_mobile_no",
+        "locality",
+        "property_address",
+        "property_possession_type",
+        "property_type",
+        "property_sub_type",
+        "property_unique_id",
+        "property_status",
+        "approval_status",
+        "auction_branch",
+        "checker_name",
+        "checker_designation",
+        "inspector_name",
+        "inspector_branch",
+        "auction_type",
+        "branch_name",
+        "borrower_name",
+        "borrower_address",
+    }
+
+    bool_fields = {"is_loan_available", "is_approved"}
+
+    for field in required_fields:
+        value = dict_body.get(field)
+        if field not in dict_body or value is None or value == "":
+            return _get_validation_response(
+                PropertyErrorCode.PR118.name,
+                PropertyErrorCode.PR118.value,
+            )
+
+    for field, value in list(dict_body.items()):
+        if value is None or value == "":
+            if value == "":
+                dict_body[field] = None
+            continue
+
+        if field in int_fields:
+            dict_body[field] = int(value)
+
+        elif field in date_fields:
+            parsed_date = (
+                value
+                if isinstance(value, datetime)
+                else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            )
+            if parsed_date.tzinfo is None:
+                parsed_date = parsed_date.replace(tzinfo=timezone.utc)
+            dict_body[field] = parsed_date
+
+        elif field in numeric_fields:
+            dict_body[field] = float(value)
+
+        elif field in str_fields:
+            coerced = str(value).strip()
+            dict_body[field] = coerced if coerced != "" else None
+
+        elif field in bool_fields:
+            if isinstance(value, str):
+                dict_body[field] = value.strip().lower() in ("true", "1", "yes")
+            else:
+                dict_body[field] = bool(value)
+
+    if dict_body.get("approval_status") is not None:
+        normalized_status = dict_body["approval_status"].lower()
+        if normalized_status not in ("pending", "approved", "disapproved"):
+            return _get_validation_response(
+                PropertyErrorCode.PR108.name,
+                "Invalid approval_status: must be pending, approved, or disapproved",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+        dict_body["approval_status"] = normalized_status
+
+    return _get_validation_response(
+        PropertyErrorCode.PR119.name,
+        PropertyErrorCode.PR119.value,
+        is_error=False,
+        status_code=status.HTTP_200_OK,
+        data=dict_body,
+    )
+
+
 def property_input_validator(
     body,
     required_fields: list,
@@ -93,74 +204,85 @@ def property_input_validator(
         )
 
     try:
-        # Fields that must contain valid dates
-        date_fields = {
-            "auction_start_date",
-            "auction_end_date",
-            "auction_verified_on",
-            "emd_start_date",
-            "emd_end_date"
-
-        }
-
-        # Fields that must be integers
-        int_fields = {
-            "auction_id",
-            "property_id",
-            "state_id",
-            "district_id",
-            "city_id",
-            "bank_id",
-        }
-
-        # Fields that must be numeric
-        numeric_fields = {
-            "emd_amount",
-            "reserve_price",
-            "increment_price"
-        }
-
-        for field in required_fields:
-            value = dict_body.get(field)
-
-            # Check required values
-            if (
-                field not in dict_body
-                or value is None
-            ):
-                return _get_validation_response(
-                    PropertyErrorCode.PR118.name,
-                    PropertyErrorCode.PR118.value,
-                )
-
-            # Convert numeric string IDs to integers
-            if field in int_fields:
-                dict_body[field] = int(value)
-
-            # Validate date fields
-            elif field in date_fields:
-
-                parsed_date = datetime.fromisoformat(value)
-
-                parsed_date = parsed_date.replace(tzinfo=timezone.utc)
-
-                dict_body[field] = parsed_date
+        return _coerce_property_fields(dict_body, required_fields)
+    except ValueError as e:
+        return _get_validation_response(
+            PropertyErrorCode.PR108.name,
+            f"Invalid field format: {e}",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    except Exception:
+        return _get_validation_response(
+            PropertyErrorCode.PR120.name,
+            PropertyErrorCode.PR120.value,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
 
 
-            # Validate monetary/decimal values
-            elif field in numeric_fields:
-
-                dict_body[field] = float(value)
-
-
+def property_update_validator(body) -> dict:
+    """Validate and normalize partial or full property update payloads."""
+    if not body:
         return _get_validation_response(
             PropertyErrorCode.PR119.name,
             PropertyErrorCode.PR119.value,
             is_error=False,
             status_code=status.HTTP_200_OK,
-            data=dict_body,
+            data={},
         )
 
+    try:
+        dict_body = json.loads(body)
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+        return _get_validation_response(
+            PropertyErrorCode.PR116.name,
+            PropertyErrorCode.PR116.value,
+        )
+
+    if not isinstance(dict_body, dict):
+        return _get_validation_response(
+            PropertyErrorCode.PR116.name,
+            PropertyErrorCode.PR116.value,
+        )
+
+    if not dict_body:
+        return _get_validation_response(
+            PropertyErrorCode.PR119.name,
+            PropertyErrorCode.PR119.value,
+            is_error=False,
+            status_code=status.HTTP_200_OK,
+            data={},
+        )
+
+    # Normalize UI camelCase aliases when snake_case keys aren't supplied
+    alias_map = {
+        "address": "property_address",
+        "pincode": "property_pincode",
+        "reservePrice": "reserve_price",
+        "emdAmount": "emd_amount",
+        "possessionStatus": "property_possession_type",
+        "type": "property_type",
+    }
+    for alias, canonical in alias_map.items():
+        if alias in dict_body and canonical not in dict_body:
+            dict_body[canonical] = dict_body.pop(alias)
+        elif alias in dict_body:
+            dict_body.pop(alias)
+
+    if "areaSqFt" in dict_body:
+        area_val = dict_body.pop("areaSqFt")
+        if "property_carpet_area_sqft" not in dict_body:
+            dict_body["property_carpet_area_sqft"] = area_val
+        if "property_build_up_area_sqft" not in dict_body:
+            dict_body["property_build_up_area_sqft"] = area_val
+
+    try:
+        return _coerce_property_fields(dict_body, required_fields=[])
+    except ValueError as e:
+        return _get_validation_response(
+            PropertyErrorCode.PR108.name,
+            f"Invalid field format: {e}",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
     except Exception:
         return _get_validation_response(
             PropertyErrorCode.PR120.name,

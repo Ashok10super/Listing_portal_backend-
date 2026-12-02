@@ -37,11 +37,9 @@ async def auth_middleware(request: Request, call_next):
 
     is_public = is_always_public or is_public_property_get
 
-    if is_public:
-        return await call_next(request)
-
-
     # Extract token from Authorization Bearer header or access_token cookie
+    # Always decode if present so public endpoints (e.g. GET /v1/properties)
+    # still recognize ADMIN / SUPER_ADMIN / USER roles and user_id.
     token = None
     auth_header = request.headers.get("authorization") or request.headers.get("Authorization")
     if auth_header and auth_header.startswith("Bearer "):
@@ -55,6 +53,9 @@ async def auth_middleware(request: Request, call_next):
             decoded_jwt_token = service_response.get("return_data", {}).get("payload", {})
             request.state.user_id = decoded_jwt_token.get("user_id")
             request.state.role = decoded_jwt_token.get("role")
+
+    if is_public:
+        return await call_next(request)
 
 
     # Protected routes require valid token

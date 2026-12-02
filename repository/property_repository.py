@@ -39,6 +39,7 @@ class PropertyRepository:
         state: Optional[str] = None,
         city: Optional[str] = None,
         district: Optional[str] = None,
+        bank_name: Optional[str] = None,
         property_type: Optional[str] = None,
         property_sub_type: Optional[str] = None,
         property_possession_type: Optional[str] = None,
@@ -110,6 +111,16 @@ class PropertyRepository:
                         where_params.append(f"%{d_val}%")
                         param_idx += 1
                     where_conditions.append(f"({' OR '.join(dist_conds)})")
+
+        if bank_name:
+            bank_vals = [b.strip() for b in bank_name.split(",") if b.strip()]
+            if bank_vals:
+                bank_conds = []
+                for b_val in bank_vals:
+                    bank_conds.append(f"COALESCE(bd.bank_name, b.bank_name) ILIKE ${param_idx}")
+                    where_params.append(f"%{b_val}%")
+                    param_idx += 1
+                where_conditions.append(f"({' OR '.join(bank_conds)})")
 
         if property_type:
             types = [t.strip() for t in property_type.split(",") if t.strip()]
@@ -193,6 +204,7 @@ class PropertyRepository:
             FROM properties p
             LEFT JOIN auction_details ad ON p.auction_id = ad.auction_id
             LEFT JOIN bank_details bd ON p.property_id = bd.property_id
+            LEFT JOIN banks b ON COALESCE(bd.bank_id, p.bank_id) = b.id
             LEFT JOIN state s ON p.state_id = s.state_id
             LEFT JOIN district d ON p.district_id = d.district_id
             LEFT JOIN city c ON p.city_id = c.city_id
@@ -270,7 +282,7 @@ class PropertyRepository:
                 ad.inspector_mobile_no,
                 ad.inspector_branch,
                 ad.auction_type,
-                bd.bank_name,
+                COALESCE(bd.bank_name, b.bank_name) AS bank_name,
                 bd.branch_name,
                 bd.borrower_name,
                 bd.borrower_address,
@@ -288,6 +300,7 @@ class PropertyRepository:
             FROM properties p
             LEFT JOIN auction_details ad ON p.auction_id = ad.auction_id
             LEFT JOIN bank_details bd ON p.property_id = bd.property_id
+            LEFT JOIN banks b ON COALESCE(bd.bank_id, p.bank_id) = b.id
             LEFT JOIN state s ON p.state_id = s.state_id
             LEFT JOIN district d ON p.district_id = d.district_id
             LEFT JOIN city c ON p.city_id = c.city_id
@@ -363,7 +376,7 @@ class PropertyRepository:
                 ad.inspector_mobile_no,
                 ad.inspector_branch,
                 ad.auction_type,
-                bd.bank_name,
+                COALESCE(bd.bank_name, b.bank_name) AS bank_name,
                 bd.branch_name,
                 bd.borrower_name,
                 bd.borrower_address,
@@ -381,6 +394,7 @@ class PropertyRepository:
             FROM properties p
             LEFT JOIN auction_details ad ON p.auction_id = ad.auction_id
             LEFT JOIN bank_details bd ON p.property_id = bd.property_id
+            LEFT JOIN banks b ON COALESCE(bd.bank_id, p.bank_id) = b.id
             LEFT JOIN state s ON p.state_id = s.state_id
             LEFT JOIN district d ON p.district_id = d.district_id
             LEFT JOIN city c ON p.city_id = c.city_id
@@ -435,69 +449,251 @@ class PropertyRepository:
         if not existing:
             return None
 
-        prop_fields = []
-        prop_params = []
-        p_idx = 1
-
-        field_mapping = {
-            "locality": "locality",
-            "property_address": "property_address",
+        # Normalize aliases if called directly from Python without validator
+        normalized = dict(update_data)
+        alias_map = {
             "address": "property_address",
-            "property_type": "property_type",
-            "type": "property_type",
-            "property_sub_type": "property_sub_type",
-            "property_possession_type": "property_possession_type",
-            "possessionStatus": "property_possession_type",
-            "property_pincode": "property_pincode",
             "pincode": "property_pincode",
+            "reservePrice": "reserve_price",
+            "emdAmount": "emd_amount",
+            "possessionStatus": "property_possession_type",
+            "type": "property_type",
         }
+        for alias, canonical in alias_map.items():
+            if alias in normalized and canonical not in normalized:
+                normalized[canonical] = normalized.pop(alias)
+        if "areaSqFt" in normalized:
+            area_val = normalized.pop("areaSqFt")
+            if "property_carpet_area_sqft" not in normalized:
+                normalized["property_carpet_area_sqft"] = area_val
+            if "property_build_up_area_sqft" not in normalized:
+                normalized["property_build_up_area_sqft"] = area_val
 
-        for key, col in field_mapping.items():
-            if key in update_data and update_data[key] is not None:
-                prop_fields.append(f"{col} = ${p_idx}")
-                prop_params.append(str(update_data[key]))
+        # Collect updates per table without duplicate column assignments
+        prop_updates: Dict[str, Any] = {}
+        prop_non_null_cols = (
+            "bank_id",
+            "state_id",
+            "district_id",
+            "city_id",
+            "property_unique_id",
+            "property_type",
+            "property_sub_type",
+            "property_possession_type",
+        )
+        for col in prop_non_null_cols:
+            if col in normalized and normalized[col] is not None:
+                prop_updates[col] = normalized[col]
+
+        prop_nullable_cols = (
+            "property_pincode",
+            "locality",
+            "property_address",
+            "property_carpet_area_sqft",
+            "property_build_up_area_sqft",
+            "property_status",
+        )
+        for col in prop_nullable_cols:
+            if col in normalized:
+                prop_updates[col] = normalized[col]
+
+        # Handle workflow approval status updates if explicitly supplied
+        prop_sql_literals: List[str] = []
+        if "approval_status" in normalized and normalized["approval_status"] is not None:
+            status_val = str(normalized["approval_status"]).lower()
+            if status_val == "approved":
+                prop_updates["is_approved"] = True
+                prop_updates["approval_status"] = "approved"
+                prop_updates["approved_by"] = user_id
+                prop_sql_literals.append("approved_at = CURRENT_TIMESTAMP")
+            elif status_val == "disapproved":
+                prop_updates["is_approved"] = False
+                prop_updates["approval_status"] = "disapproved"
+                prop_updates["disapproved_by"] = user_id
+            elif status_val == "pending":
+                prop_updates["is_approved"] = False
+                prop_updates["approval_status"] = "pending"
+                prop_updates["approved_by"] = None
+                prop_updates["approved_at"] = None
+                prop_updates["disapproved_by"] = None
+        elif "is_approved" in normalized and normalized["is_approved"] is not None:
+            is_app = bool(normalized["is_approved"])
+            prop_updates["is_approved"] = is_app
+            prop_updates["approval_status"] = "approved" if is_app else "pending"
+            if is_app:
+                prop_updates["approved_by"] = user_id
+                prop_sql_literals.append("approved_at = CURRENT_TIMESTAMP")
+
+        auction_updates: Dict[str, Any] = {}
+        auction_non_null_cols = (
+            "auction_start_date",
+            "auction_end_date",
+            "emd_amount",
+            "reserve_price",
+            "auction_type",
+        )
+        for col in auction_non_null_cols:
+            if col in normalized and normalized[col] is not None:
+                auction_updates[col] = normalized[col]
+
+        auction_nullable_cols = (
+            "auction_verified_on",
+            "auction_branch",
+            "checker_name",
+            "checker_designation",
+            "emd_start_date",
+            "emd_end_date",
+            "increment_price",
+            "inspector_name",
+            "inspector_mobile_no",
+            "inspector_branch",
+        )
+        for col in auction_nullable_cols:
+            if col in normalized:
+                auction_updates[col] = normalized[col]
+
+        bank_updates: Dict[str, Any] = {}
+        if "bank_id" in normalized and normalized["bank_id"] is not None:
+            bank_updates["bank_id"] = normalized["bank_id"]
+        bank_nullable_cols = (
+            "branch_name",
+            "borrower_name",
+            "borrower_address",
+            "is_loan_available",
+            "percentage_of_loan",
+        )
+        for col in bank_nullable_cols:
+            if col in normalized:
+                bank_updates[col] = normalized[col]
+
+        async with self.database_connection.acquire() as conn:
+            async with conn.transaction():
+                # 1. Update auction_details (or create if missing and fields were sent)
+                if auction_updates:
+                    if existing.get("auction_id"):
+                        a_fields = []
+                        a_params = []
+                        for idx, (col, val) in enumerate(auction_updates.items(), start=1):
+                            a_fields.append(f"{col} = ${idx}")
+                            a_params.append(val)
+                        a_params.append(existing["auction_id"])
+                        await conn.execute(
+                            f"UPDATE auction_details SET {', '.join(a_fields)} WHERE auction_id = ${len(a_params)}",
+                            *a_params,
+                        )
+                    else:
+                        new_auction_id = await conn.fetchval(
+                            """
+                            INSERT INTO auction_details (
+                                auction_id, auction_start_date, auction_end_date, auction_verified_on,
+                                auction_branch, checker_name, checker_designation, emd_amount,
+                                emd_start_date, emd_end_date, reserve_price, increment_price,
+                                inspector_name, inspector_mobile_no, inspector_branch, auction_type, created_at
+                            )
+                            VALUES (
+                                COALESCE((SELECT MAX(auction_id) FROM auction_details), 0) + 1,
+                                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, CURRENT_TIMESTAMP
+                            )
+                            RETURNING auction_id
+                            """,
+                            auction_updates.get("auction_start_date"),
+                            auction_updates.get("auction_end_date"),
+                            auction_updates.get("auction_verified_on"),
+                            auction_updates.get("auction_branch"),
+                            auction_updates.get("checker_name"),
+                            auction_updates.get("checker_designation"),
+                            auction_updates.get("emd_amount"),
+                            auction_updates.get("emd_start_date"),
+                            auction_updates.get("emd_end_date"),
+                            auction_updates.get("reserve_price"),
+                            auction_updates.get("increment_price"),
+                            auction_updates.get("inspector_name"),
+                            auction_updates.get("inspector_mobile_no"),
+                            auction_updates.get("inspector_branch"),
+                            auction_updates.get("auction_type") or "E-Auction",
+                        )
+                        prop_updates["auction_id"] = new_auction_id
+
+                # 2. Update properties
+                p_fields = []
+                p_params = []
+                p_idx = 1
+                for col, val in prop_updates.items():
+                    p_fields.append(f"{col} = ${p_idx}")
+                    p_params.append(val)
+                    p_idx += 1
+
+                p_fields.append(f"modified_by = ${p_idx}")
+                p_params.append(user_id)
                 p_idx += 1
+                p_fields.append("updated_at = CURRENT_TIMESTAMP")
+                p_fields.extend(prop_sql_literals)
 
-        if "areaSqFt" in update_data or "property_carpet_area_sqft" in update_data:
-            val = float(update_data.get("areaSqFt") or update_data.get("property_carpet_area_sqft") or 1200)
-            prop_fields.append(f"property_carpet_area_sqft = ${p_idx}")
-            prop_params.append(val)
-            p_idx += 1
-            prop_fields.append(f"property_build_up_area_sqft = ${p_idx}")
-            prop_params.append(val)
-            p_idx += 1
+                p_params.append(property_id)
+                await conn.execute(
+                    f"UPDATE properties SET {', '.join(p_fields)} WHERE property_id = ${p_idx}",
+                    *p_params,
+                )
 
-        prop_fields.append(f"modified_by = ${p_idx}")
-        prop_params.append(user_id)
-        p_idx += 1
-
-        prop_fields.append("updated_at = CURRENT_TIMESTAMP")
-
-        prop_params.append(property_id)
-        prop_update_query = f"UPDATE properties SET {', '.join(prop_fields)} WHERE property_id = ${p_idx}"
-        await self.database_connection.execute(prop_update_query, *prop_params)
-
-        # Update auction_details if auction fields provided
-        auction_fields = []
-        auction_params = []
-        a_idx = 1
-        if "reservePrice" in update_data or "reserve_price" in update_data:
-            rp = int(update_data.get("reservePrice") or update_data.get("reserve_price"))
-            auction_fields.append(f"reserve_price = ${a_idx}")
-            auction_params.append(rp)
-            a_idx += 1
-        if "emdAmount" in update_data or "emd_amount" in update_data:
-            emd = float(update_data.get("emdAmount") or update_data.get("emd_amount"))
-            auction_fields.append(f"emd_amount = ${a_idx}")
-            auction_params.append(emd)
-            a_idx += 1
-
-        if auction_fields and existing.get("auction_id"):
-            auction_params.append(existing["auction_id"])
-            auction_update_query = f"UPDATE auction_details SET {', '.join(auction_fields)} WHERE auction_id = ${a_idx}"
-            await self.database_connection.execute(auction_update_query, *auction_params)
+                # 3. Update or insert bank_details
+                if bank_updates:
+                    b_fields = []
+                    b_params = []
+                    b_idx = 1
+                    for col, val in bank_updates.items():
+                        b_fields.append(f"{col} = ${b_idx}")
+                        b_params.append(val)
+                        b_idx += 1
+                    b_fields.append("updated_at = CURRENT_TIMESTAMP")
+                    b_params.append(property_id)
+                    updated_bank_row = await conn.fetchval(
+                        f"UPDATE bank_details SET {', '.join(b_fields)} WHERE property_id = ${b_idx} RETURNING property_id",
+                        *b_params,
+                    )
+                    if not updated_bank_row:
+                        await conn.execute(
+                            """
+                            INSERT INTO bank_details (
+                                property_id, bank_id, branch_name, borrower_name,
+                                borrower_address, is_loan_available, percentage_of_loan,
+                                created_at, updated_at
+                            )
+                            VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                            """,
+                            property_id,
+                            bank_updates.get("bank_id") or existing.get("bank_id"),
+                            bank_updates.get("branch_name"),
+                            bank_updates.get("borrower_name"),
+                            bank_updates.get("borrower_address"),
+                            bank_updates.get("is_loan_available"),
+                            bank_updates.get("percentage_of_loan"),
+                        )
 
         return await self.get_property_by_id(property_id, user_id=user_id)
+
+    async def delete_property(self, property_id: int) -> Optional[Dict[str, Any]]:
+        existing = await self.get_property_by_id(property_id)
+        if not existing:
+            return None
+
+        auction_id = existing.get("auction_id")
+        async with self.database_connection.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("DELETE FROM property_media_link WHERE property_id = $1", property_id)
+                await conn.execute("DELETE FROM auction_document_link WHERE property_id = $1", property_id)
+                await conn.execute("DELETE FROM liked_properties WHERE property_id = $1", property_id)
+                await conn.execute("DELETE FROM bank_details WHERE property_id = $1", property_id)
+                await conn.execute("DELETE FROM properties WHERE property_id = $1", property_id)
+
+                if auction_id is not None:
+                    ref_count = await conn.fetchval(
+                        "SELECT COUNT(*) FROM properties WHERE auction_id = $1",
+                        auction_id,
+                    )
+                    if ref_count == 0:
+                        await conn.execute("DELETE FROM auction_details WHERE auction_id = $1", auction_id)
+
+        return existing
 
     async def create_property(self, property_data: Dict[str, Any], user_id: int) -> Optional[Dict[str, Any]]:
         async with self.database_connection.acquire() as conn:

@@ -24,3 +24,4 @@ class PropertyErrorCode(enum.Enum):
     PR120 = "Internal Server Error"
     PR121 = "Id fetched successfully"
     PR122 = 'Id updated successfully'
+    PR123 = "Property deleted successfully"

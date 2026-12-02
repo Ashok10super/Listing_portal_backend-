@@ -2,7 +2,7 @@ import json
 from typing import Optional
 from fastapi import APIRouter, Request, Query, status
 from starlette.responses import JSONResponse
-from data_validation.input_data_validator import property_input_validator,validate_identity_generator_input
+from data_validation.input_data_validator import property_input_validator, property_update_validator, validate_identity_generator_input
 from repository.property_repository import PropertyRepository
 from repository.generated_identity_repository import GeneratedIdentityRepository
 from repository.search_filter_repository import SearchFilterRepository
@@ -38,6 +38,7 @@ async def get_properties(
     state: Optional[str] = Query(None, description="State name or state_id (comma-separated for multiple)"),
     city: Optional[str] = Query(None, description="City name or city_id (comma-separated for multiple)"),
     district: Optional[str] = Query(None, description="District name or district_id"),
+    bank_name: Optional[str] = Query(None, description="Bank name filter"),
     property_type: Optional[str] = Query(None, description="Property type e.g. Residential, Commercial"),
     property_typre: Optional[str] = Query(None, description="Alias for property_type typo"),
     property_sub_type: Optional[str] = Query(None, description="Property sub-type e.g. Apartment, Land"),
@@ -149,6 +150,7 @@ async def get_properties(
         state=state,
         city=city,
         district=district,
+        bank_name=bank_name,
         property_type=property_type,
         property_typre=property_typre,
         property_sub_type=property_sub_type,
@@ -293,9 +295,9 @@ async def get_property_by_id(
 
     return JSONResponse(
         status_code=status.HTTP_200_OK,
-        content={"data": service_response.get("response")},
+        content=service_response.get("response"),
     )
-
+        
 
 @properties_router.post("/v1/properties/{property_id}/approve")
 @properties_router.post("/properties/{property_id}/approve")
@@ -371,17 +373,41 @@ async def update_property(property_id: int, request: Request) -> JSONResponse:
             content={"data": {"code": PropertyErrorCode.PR115.name, "message": "Unauthorized: Only Admins can update properties", "data": None}},
         )
 
-    try:
-        body = await request.body()
-        update_data = json.loads(body) if body else {}
-    except Exception:
+    body = await request.body()
+    validation_response = property_update_validator(body)
+    if validation_response.get("is_error"):
         return JSONResponse(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            content={"data": {"code": "PR116", "message": "Invalid JSON body", "data": None}},
+            status_code=validation_response.get("status_code", status.HTTP_400_BAD_REQUEST),
+            content={"data": validation_response.get("response")},
+        )
+
+    update_data = validation_response.get("response", {}).get("data") or {}
+    service = _get_property_service(request)
+    service_response = await service.update_property(property_id=property_id, update_data=update_data, user_id=user_id)
+
+    if service_response.get("is_error"):
+        status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+        if service_response.get("response", {}).get("code") == PropertyErrorCode.PR103.name:
+            status_code = status.HTTP_404_NOT_FOUND
+        return JSONResponse(status_code=status_code, content={"data": service_response.get("response")})
+
+    return JSONResponse(status_code=status.HTTP_200_OK, content={"data": service_response.get("response")})
+
+
+@properties_router.delete("/v1/properties/{property_id}")
+@properties_router.delete("/properties/{property_id}")
+async def delete_property(property_id: int, request: Request) -> JSONResponse:
+    role = getattr(request.state, "role", None)
+    normalized_role = str(role).upper() if role else None
+
+    if normalized_role not in ("ADMIN", "SUPER_ADMIN"):
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"data": {"code": PropertyErrorCode.PR115.name, "message": "Unauthorized: Only Admins can delete properties", "data": None}},
         )
 
     service = _get_property_service(request)
-    service_response = await service.update_property(property_id=property_id, update_data=update_data, user_id=user_id)
+    service_response = await service.delete_property(property_id=property_id)
 
     if service_response.get("is_error"):
         status_code = status.HTTP_500_INTERNAL_SERVER_ERROR

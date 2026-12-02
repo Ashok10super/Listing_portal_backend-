@@ -8,6 +8,7 @@ from error_codes.search_filter_error_code import FilterLookupErrorCodes
 from repository.property_repository import PropertyRepository
 from repository.search_filter_repository import SearchFilterRepository
 from service.genearted_identity_service import GeneratedIdentityService
+from service.media_service import MediaService
 
 
 class PropertyService:
@@ -20,6 +21,7 @@ class PropertyService:
         state: Optional[str] = None,
         city: Optional[str] = None,
         district: Optional[str] = None,
+        bank_name: Optional[str] = None,
         property_type: Optional[str] = None,
         property_typre: Optional[str] = None,  # Handle query typo parameter alias
         property_sub_type: Optional[str] = None,
@@ -50,6 +52,7 @@ class PropertyService:
                 state=state,
                 city=city,
                 district=district,
+                bank_name=bank_name,
                 property_type=effective_property_type,
                 property_sub_type=property_sub_type,
                 property_possession_type=property_possession_type,
@@ -186,6 +189,31 @@ class PropertyService:
             )
         except Exception as e:
             logging.error(f"Error in update_property: {e}")
+            return self.__get_service_response(
+                code=PropertyErrorCode.PR109.name,
+                message=PropertyErrorCode.PR109.value,
+            )
+
+    async def delete_property(self, property_id: int) -> Dict[str, Any]:
+        try:
+            deleted = await self.property_repository.delete_property(property_id=property_id)
+            if not deleted:
+                return self.__get_service_response(
+                    code=PropertyErrorCode.PR103.name,
+                    message=PropertyErrorCode.PR103.value,
+                )
+            media_urls = deleted.get("media_urls") or []
+            for url in media_urls:
+                if isinstance(url, str):
+                    await MediaService.delete_gcs_blob_from_url(property_id=property_id, media_url=url)
+            return self.__get_service_response(
+                code=PropertyErrorCode.PR123.name,
+                message=PropertyErrorCode.PR123.value,
+                is_error=False,
+                data={"property_id": property_id},
+            )
+        except Exception as e:
+            logging.error(f"Error in delete_property: {e}")
             return self.__get_service_response(
                 code=PropertyErrorCode.PR109.name,
                 message=PropertyErrorCode.PR109.value,
